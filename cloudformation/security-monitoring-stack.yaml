@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloud Security Incident Response Monitoring & Automated Remediation Stack.
+  Provisions simulated vulnerable resources (S3 bucket + Security Group), CloudTrail,
+  SNS alerting, EventBridge rules, and AWS Lambda functions for alerting and
+  automated misconfiguration remediation.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: sim-ir
+    Description: Prefix applied to resource names for environment isolation.
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address to subscribe to the Security Alerts SNS topic.
+
+  LambdaCodeBucket:
+    Type: String
+    Description: S3 bucket containing the packaged Lambda deployment zip.
+
+  LambdaCodeKey:
+    Type: String
+    Default: lambdas.zip
+    Description: S3 object key for the packaged Lambda deployment zip.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the simulated vulnerable Security Group will be created.
+
+  AllowedPublicPorts:
+    Type: String
+    Default: ""
+    Description: Optional comma-separated TCP ports allowed on 0.0.0.0/0 (e.g., "80,443").
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Alerting Channel (SNS)
+  # ---------------------------------------------------------------------------
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${EnvironmentName}-security-alerts"
+      DisplayName: Cloud Security IR Alerts
+      KmsMasterKeyId: alias/aws/sns
+
+  SecurityAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref SecurityAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------------------------------------------------------------------------
+  # 2. Simulated Vulnerable Resources (Lab Targets)
+  # ---------------------------------------------------------------------------
+  SimulatedSensitiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${EnvironmentName}-sensitive-data-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Intentionally permissive for IR simulation so public-exposure tests can be executed.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+
+  SimulatedVulnerableSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-vulnerable-app-sg"
+      GroupDescription: Simulated application Security Group for IR automation testing
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.0.0/8
+          Description: Internal HTTPS baseline rule
+
+  # ---------------------------------------------------------------------------
+  # 3. CloudTrail Audit Logging
+  # ---------------------------------------------------------------------------
+  CloudTrailLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${EnvironmentName}-cloudtrail-logs-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  CloudTrailLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CloudTrailLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt CloudTrailLogsBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${CloudTrailLogsBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+
+  SecurityAuditTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: CloudTrailLogsBucketPolicy
+    Properties:
+      TrailName: !Sub "${EnvironmentName}-audit-trail"
+      S3BucketName: !Ref CloudTrailLogsBucket
+      IsLogging: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: true
+      EnableLogFileValidation: true
+
+  # ---------------------------------------------------------------------------
+  # 4. Least-Privilege IAM Roles for Lambda Functions
+  # ---------------------------------------------------------------------------
+  AlertLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-alert-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishSecurityAlerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+
+  S3RemediationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-s3-remediation-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemediateS3PublicAccessAndAlert
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutBucketPublicAccessBlock
+                  - s3:GetBucketAcl
+                  - s3:PutBucketAcl
+                  - s3:GetBucketPolicy
+                Resource: "*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+
+  SgRemediationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-sg-remediation-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemediateOpenSecurityGroupsAndAlert
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: "*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+
+  # ---------------------------------------------------------------------------
+  # 5. Lambda Functions & EventBridge Triggers
+  # ---------------------------------------------------------------------------
+  AlertSuspiciousApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${EnvironmentName}-alert-suspicious-api"
+      Runtime: python3.12
+      Handler: alert_suspicious_api.lambda_handler
+      Role: !GetAtt AlertLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SecurityAlertsTopic
+          LOG_LEVEL: INFO
+
+  SuspiciousApiEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${EnvironmentName}-suspicious-api-rule"
+      Description: Route high-risk CloudTrail API calls to the alerting Lambda.
+      State: ENABLED
+      EventPattern:
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventName:
+            - DeleteBucketPublicAccessBlock
+            - PutBucketPublicAccessBlock
+            - PutBucketAcl
+            - PutBucketPolicy
+            - AuthorizeSecurityGroupIngress
+            - StopLogging
+            - DeleteTrail
+            - CreateAccessKey
+            - AttachUserPolicy
+      Targets:
+        - Id: AlertSuspiciousApiTarget
+          Arn: !GetAtt AlertSuspiciousApiFunction.Arn
+
+  AlertLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertSuspiciousApiFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SuspiciousApiEventRule.Arn
+
+  RemediateS3PublicExposureFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${EnvironmentName}-remediate-s3-exposure"
+      Runtime: python3.12
+      Handler: remediate_s3_public_exposure.lambda_handler
+      Role: !GetAtt S3RemediationLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SecurityAlertsTopic
+          EXEMPT_BUCKETS: !Ref CloudTrailLogsBucket
+          LOG_LEVEL: INFO
+
+  S3ExposureEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${EnvironmentName}-s3-exposure-remediation-rule"
+      Description: Trigger automated S3 public exposure remediation on bucket ACL/policy/PAB changes.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - s3.amazonaws.com
+          eventName:
+            - DeleteBucketPublicAccessBlock
+            - PutBucketPublicAccessBlock
+            - PutBucketAcl
+            - PutBucketPolicy
+      Targets:
+        - Id: RemediateS3Target
+          Arn: !GetAtt RemediateS3PublicExposureFunction.Arn
+
+  S3RemediationLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RemediateS3PublicExposureFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3ExposureEventRule.Arn
+
+  RemediateOpenSgFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${EnvironmentName}-remediate-open-sg"
+      Runtime: python3.12
+      Handler: remediate_open_security_group.lambda_handler
+      Role: !GetAtt SgRemediationLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SecurityAlertsTopic
+          ALLOWED_PUBLIC_PORTS: !Ref AllowedPublicPorts
+          LOG_LEVEL: INFO
+
+  OpenSgEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${EnvironmentName}-open-sg-remediation-rule"
+      Description: Trigger automated Security Group remediation on ingress changes.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+      Targets:
+        - Id: RemediateOpenSgTarget
+          Arn: !GetAtt RemediateOpenSgFunction.Arn
+
+  SgRemediationLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RemediateOpenSgFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt OpenSgEventRule.Arn
+
+Outputs:
+  SecurityAlertsTopicArn:
+    Description: ARN of the SNS topic for security alerts and remediation reports.
+    Value: !Ref SecurityAlertsTopic
+
+  SimulatedSensitiveBucketName:
+    Description: Name of the simulated vulnerable S3 bucket.
+    Value: !Ref SimulatedSensitiveBucket
+
+  SimulatedVulnerableSecurityGroupId:
+    Description: ID of the simulated vulnerable Security Group.
+    Value: !Ref SimulatedVulnerableSecurityGroup
+
+  AlertSuspiciousApiFunctionArn:
+    Description: ARN of the suspicious API alerting Lambda function.
+    Value: !GetAtt AlertSuspiciousApiFunction.Arn
+
+  RemediateS3FunctionArn:
+    Description: ARN of the S3 public exposure remediation Lambda function.
+    Value: !GetAtt RemediateS3PublicExposureFunction.Arn
+
+  RemediateSgFunctionArn:
+    Description: ARN of the Security Group remediation Lambda function.
+    Value: !GetAtt RemediateOpenSgFunction.Arn
